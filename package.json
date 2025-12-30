@@ -1,0 +1,19 @@
+{
+  "name": "pdf-to-audio",
+  "version": "1.0.0",
+  "description": "Conversor de PDF para áudio (MP3)",
+  "main": "server.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "license": "ISC",
+  "dependencies": {
+    "express": "^5.2.1",
+    "gtts": "^0.2.1",
+    "multer": "^2.0.2",
+    "pdf-parse": "1.1.1",
+    "pdfjs-dist": "2.16.105",
+    "uuid": "8.3.2"
+  }
+}

@@ -1,0 +1,385 @@
+/**
+ * server.js (v2 - pronto para PDF grande)
+ *
+ * Melhorias:
+ * - Extração de texto por PÁGINA usando pdfjs-dist (menos RAM, progresso real)
+ * - Sem truncar texto do PDF (não corta para “demonstração”)
+ * - Geração de MP3 em partes + concatenação com ffmpeg (mais confiável)
+ * - SSE para progresso em tempo real
+ */
+
+const express = require("express");
+const path = require("path");
+const fs = require("fs");
+const multer = require("multer");
+const { v4: uuidv4 } = require("uuid"); // uuid@8 funciona com require
+const gTTS = require("gtts");
+const { spawn } = require("child_process");
+
+// pdfjs legacy build (compatível com Node)
+const pdfjsLib = require("pdfjs-dist/legacy/build/pdf.js");
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+
+const PUBLIC_DIR = path.join(__dirname, "public");
+const UPLOADS_DIR = path.join(__dirname, "uploads");
+const AUDIO_DIR = path.join(__dirname, "audio");
+const TMP_DIR = path.join(__dirname, "tmp");
+
+for (const dir of [UPLOADS_DIR, AUDIO_DIR, TMP_DIR]) {
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+}
+
+app.use(express.static(PUBLIC_DIR));
+app.use("/audio", express.static(AUDIO_DIR));
+
+/**
+ * Jobs em memória (didático)
+ */
+const jobs = new Map();
+const sseClients = new Map();
+
+function updateJob(jobId, patch) {
+  const job = jobs.get(jobId);
+  if (!job) return;
+
+  const updated = { ...job, ...patch };
+  jobs.set(jobId, updated);
+
+  const clients = sseClients.get(jobId);
+  if (clients && clients.size > 0) {
+    const payload = JSON.stringify({
+      jobId,
+      status: updated.status,
+      progress: updated.progress,
+      message: updated.message,
+      audioUrl: updated.audioUrl || null,
+      error: updated.error || null,
+    });
+
+    for (const res of clients) {
+      res.write(`event: progress\n`);
+      res.write(`data: ${payload}\n\n`);
+    }
+  }
+}
+
+/**
+ * multer
+ */
+const storage = multer.diskStorage({
+  destination: (req, file, cb) => cb(null, UPLOADS_DIR),
+  filename: (req, file, cb) => {
+    const safe = file.originalname.replace(/[^\w.-]+/g, "_");
+    cb(null, `${Date.now()}_${safe}`);
+  },
+});
+
+function fileFilter(req, file, cb) {
+  if (file.mimetype === "application/pdf") return cb(null, true);
+  return cb(new Error("Envie um arquivo PDF válido."), false);
+}
+
+const upload = multer({ storage, fileFilter });
+
+/**
+ * Normaliza texto
+ */
+function normalizeText(text) {
+  return (text || "")
+    .replace(/\s+/g, " ")
+    .replace(/\u0000/g, "")
+    .replace(/•/g, "-")
+    .trim();
+}
+
+/**
+ * Extrai texto por página com pdfjs-dist (bem mais estável pra PDF grande).
+ * Atualiza progresso conforme vai lendo páginas.
+ */
+async function extractTextByPage(jobId, pdfPath) {
+  const data = new Uint8Array(fs.readFileSync(pdfPath));
+  const loadingTask = pdfjsLib.getDocument({ data, disableWorker: true });
+  const pdf = await loadingTask.promise;
+
+  const totalPages = pdf.numPages;
+  let fullText = "";
+
+  for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
+    const page = await pdf.getPage(pageNum);
+    const content = await page.getTextContent();
+
+    // junta os itens de texto da página
+    const pageText = content.items
+      .filter((it) => it.str)
+      .map((it) => it.str)
+      .join(" ");
+
+    fullText += pageText + "\n\n";
+
+    const pct = Math.round((pageNum / totalPages) * 35); // 0..35% só para extração
+    updateJob(jobId, {
+      status: "processing",
+      progress: Math.max(1, pct),
+      message: `Extraindo texto: página ${pageNum}/${totalPages}...`,
+    });
+  }
+
+  return normalizeText(fullText);
+}
+
+/**
+ * Quebra texto em partes para gTTS (evita falhas por texto grande)
+ */
+function chunkText(text, maxLen = 1200) {
+  const chunks = [];
+  let current = "";
+
+  // quebra por frases simples
+  const sentences = text.split(/(?<=[.!?])\s+/);
+
+  for (const s of sentences) {
+    if (s.length > maxLen) {
+      // se a frase for gigante, corta na força
+      for (let i = 0; i < s.length; i += maxLen) {
+        const part = s.slice(i, i + maxLen);
+        if ((current + " " + part).length > maxLen) {
+          if (current.trim()) chunks.push(current.trim());
+          current = part;
+        } else {
+          current += (current ? " " : "") + part;
+        }
+      }
+      continue;
+    }
+
+    if ((current + " " + s).length > maxLen) {
+      if (current.trim()) chunks.push(current.trim());
+      current = s;
+    } else {
+      current += (current ? " " : "") + s;
+    }
+  }
+
+  if (current.trim()) chunks.push(current.trim());
+  return chunks;
+}
+
+/**
+ * Gera MP3 em várias partes e depois concatena com ffmpeg (ideal).
+ * Se ffmpeg não existir, cai para concatenação simples (menos perfeita).
+ */
+async function textToMp3Large(jobId, text, lang, outputFilePath) {
+  const chunks = chunkText(text, 1200);
+  const partsDir = path.join(TMP_DIR, jobId);
+  if (!fs.existsSync(partsDir)) fs.mkdirSync(partsDir, { recursive: true });
+
+  const partFiles = [];
+
+  // Gera mp3 por chunk (vai de ~35% até ~90%)
+  for (let i = 0; i < chunks.length; i++) {
+    const pct = 35 + Math.round(((i + 1) / chunks.length) * 55); // 35..90
+    updateJob(jobId, {
+      status: "processing",
+      progress: Math.min(90, pct),
+      message: `Gerando áudio: parte ${i + 1}/${chunks.length}...`,
+    });
+
+    const partPath = path.join(partsDir, `part_${String(i).padStart(5, "0")}.mp3`);
+    partFiles.push(partPath);
+
+    await new Promise((resolve, reject) => {
+      const tts = new gTTS(chunks[i], lang);
+      tts.save(partPath, (err) => (err ? reject(err) : resolve()));
+    });
+
+    // Pequena pausa ajuda em PDFs MUITO grandes (evita “rajada” de requisições)
+    if ((i + 1) % 20 === 0) {
+      await new Promise((r) => setTimeout(r, 400));
+    }
+  }
+
+  updateJob(jobId, {
+    status: "processing",
+    progress: 92,
+    message: "Juntando as partes do MP3 (ffmpeg)...",
+  });
+
+  // tenta ffmpeg concat (melhor)
+  const concatList = path.join(partsDir, "concat.txt");
+  fs.writeFileSync(
+    concatList,
+    partFiles.map((f) => `file '${f.replace(/'/g, "'\\''")}'`).join("\n"),
+    "utf8"
+  );
+
+  const ffmpegOk = await new Promise((resolve) => {
+    const p = spawn("ffmpeg", ["-version"]);
+    p.on("error", () => resolve(false));
+    p.on("close", (code) => resolve(code === 0));
+  });
+
+  if (ffmpegOk) {
+    await new Promise((resolve, reject) => {
+      const args = ["-y", "-f", "concat", "-safe", "0", "-i", concatList, "-c", "copy", outputFilePath];
+      const p = spawn("ffmpeg", args);
+
+      p.on("error", reject);
+      p.stderr.on("data", () => {}); // evita “barulho” no console
+      p.on("close", (code) => (code === 0 ? resolve() : reject(new Error("ffmpeg falhou ao concatenar"))));
+    });
+  } else {
+    // fallback (menos perfeito)
+    const ws = fs.createWriteStream(outputFilePath);
+    for (const pf of partFiles) {
+      const buf = fs.readFileSync(pf);
+      ws.write(buf);
+    }
+    ws.end();
+  }
+
+  updateJob(jobId, {
+    status: "done",
+    progress: 100,
+    message: "Concluído!",
+  });
+
+  // limpa temporários
+  try { fs.rmSync(partsDir, { recursive: true, force: true }); } catch (_) {}
+}
+
+/**
+ * POST /api/jobs
+ */
+app.post("/api/jobs", upload.single("pdf"), async (req, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ error: "Nenhum PDF enviado." });
+
+    const jobId = uuidv4();
+    const langChoice = (req.body.lang || "pt").toLowerCase();
+    const lang = langChoice === "en" ? "en-us" : "pt-br";
+
+    jobs.set(jobId, {
+      id: jobId,
+      status: "queued",
+      progress: 0,
+      message: "Job criado. Iniciando...",
+      audioUrl: null,
+      text: "",
+      lang,
+      createdAt: Date.now(),
+      error: null,
+    });
+
+    res.json({ jobId });
+
+    (async () => {
+      try {
+        updateJob(jobId, { status: "processing", progress: 1, message: "Iniciando..." });
+
+        // 1) extrair texto por página
+        const text = await extractTextByPage(jobId, req.file.path);
+        if (!text) throw new Error("Não consegui extrair texto do PDF (pode ser escaneado/imagem).");
+
+        // guarda texto (para Web Speech / prévia)
+        updateJob(jobId, { text, progress: 40, message: "Texto extraído. Gerando MP3..." });
+
+        // 2) gerar mp3 final
+        const outFile = path.join(AUDIO_DIR, `${jobId}.mp3`);
+        const audioUrl = `/audio/${jobId}.mp3`;
+        updateJob(jobId, { audioUrl });
+
+        await textToMp3Large(jobId, text, lang, outFile);
+
+        // remove PDF enviado
+        try { fs.unlinkSync(req.file.path); } catch (_) {}
+
+      } catch (err) {
+        console.error(err);
+        updateJob(jobId, {
+          status: "error",
+          progress: 100,
+          message: "Falha ao processar.",
+          error: err.message || "Erro desconhecido",
+        });
+        try { fs.unlinkSync(req.file.path); } catch (_) {}
+      }
+    })();
+
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Erro ao criar job." });
+  }
+});
+
+/**
+ * GET /api/jobs/:id
+ */
+app.get("/api/jobs/:id", (req, res) => {
+  const job = jobs.get(req.params.id);
+  if (!job) return res.status(404).json({ error: "Job não encontrado." });
+
+  res.json({
+    jobId: job.id,
+    status: job.status,
+    progress: job.progress,
+    message: job.message,
+    audioUrl: job.audioUrl,
+    error: job.error,
+  });
+});
+
+/**
+ * GET /api/jobs/:id/text
+ * Para Web Speech, devolvemos o texto completo (o front usa só prévia).
+ */
+app.get("/api/jobs/:id/text", (req, res) => {
+  const job = jobs.get(req.params.id);
+  if (!job) return res.status(404).json({ error: "Job não encontrado." });
+  if (!job.text) return res.status(400).json({ error: "Texto ainda não disponível." });
+
+  res.json({ text: job.text, lang: job.lang });
+});
+
+/**
+ * SSE stream
+ */
+app.get("/api/jobs/:id/stream", (req, res) => {
+  const jobId = req.params.id;
+  const job = jobs.get(jobId);
+  if (!job) return res.status(404).end();
+
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache, no-transform");
+  res.setHeader("Connection", "keep-alive");
+
+  res.write(`event: progress\n`);
+  res.write(`data: ${JSON.stringify({
+    jobId,
+    status: job.status,
+    progress: job.progress,
+    message: job.message,
+    audioUrl: job.audioUrl || null,
+    error: job.error || null,
+  })}\n\n`);
+
+  if (!sseClients.has(jobId)) sseClients.set(jobId, new Set());
+  sseClients.get(jobId).add(res);
+
+  req.on("close", () => {
+    const set = sseClients.get(jobId);
+    if (set) {
+      set.delete(res);
+      if (set.size === 0) sseClients.delete(jobId);
+    }
+  });
+});
+
+app.get("/", (req, res) => {
+  res.sendFile(path.join(PUBLIC_DIR, "index.html"));
+});
+
+app.listen(PORT, () => {
+  console.log(`✅ Rodando em http://localhost:${PORT}`);
+});

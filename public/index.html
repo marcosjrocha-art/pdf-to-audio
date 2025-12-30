@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>PDF → Áudio (MP3) - Partes</title>
+  <link rel="stylesheet" href="style.css"/>
+</head>
+<body>
+  <main class="container">
+    <header class="header">
+      <h1>PDF → Áudio (MP3)</h1>
+      <p>Pronto para PDF grande: gera MP3 em partes (por bloco de páginas).</p>
+    </header>
+
+    <section class="card">
+      <div class="field">
+        <label for="pdfInput">1) Selecione um PDF</label>
+        <input id="pdfInput" type="file" accept="application/pdf" />
+        <small id="fileInfo" class="muted">Nenhum arquivo selecionado.</small>
+      </div>
+
+      <div class="field">
+        <label for="langSelect">2) Idioma do MP3 (gTTS)</label>
+        <select id="langSelect">
+          <option value="pt" selected>pt-BR (Português)</option>
+          <option value="en">en-US (English)</option>
+        </select>
+      </div>
+
+      <div class="field">
+        <label for="pagesPerPart">3) Tamanho de cada parte (páginas por MP3)</label>
+        <select id="pagesPerPart">
+          <option value="5">5 páginas</option>
+          <option value="10" selected>10 páginas (recomendado)</option>
+          <option value="15">15 páginas</option>
+          <option value="20">20 páginas</option>
+          <option value="25">25 páginas</option>
+          <option value="30">30 páginas (máx.)</option>
+        </select>
+        <small class="muted">PDF grande fica mais estável gerando vários MP3 menores.</small>
+      </div>
+
+      <div class="actions">
+        <button id="startBtn">Converter em Áudio (por partes)</button>
+        <button id="extractBtn" class="secondary" type="button">Extrair texto + Ler (Web Speech)</button>
+      </div>
+
+      <div class="status">
+        <div id="statusMsg" class="statusMsg">Status: aguardando...</div>
+      </div>
+
+      <div class="progressWrap">
+        <div class="progressBar">
+          <div id="progressFill" class="progressFill" style="width: 0%"></div>
+        </div>
+        <div id="progressText" class="muted">0%</div>
+      </div>
+
+      <div id="result" class="result hidden">
+        <h2>Partes geradas</h2>
+        <div id="partsList" class="partsList"></div>
+      </div>
+
+      <div id="speechBox" class="speech hidden">
+        <h2>Leitura no navegador (Web Speech)</h2>
+
+        <div class="field">
+          <label for="voiceSelect">Voz</label>
+          <select id="voiceSelect"></select>
+          <small class="muted">
+            No Linux, as vozes podem variar conforme navegador/sistema.
+            Se não aparecer, use o MP3 (que é o principal).
+          </small>
+        </div>
+
+        <div class="actions">
+          <button id="speakBtn" type="button">▶ Ler</button>
+          <button id="pauseBtn" class="secondary" type="button">⏸ Pausar</button>
+          <button id="resumeBtn" class="secondary" type="button">⏵ Retomar</button>
+          <button id="stopBtn" class="secondary" type="button">⏹ Parar</button>
+        </div>
+
+        <div class="field">
+          <label for="textPreview">Texto extraído (prévia)</label>
+          <textarea id="textPreview" rows="6" readonly></textarea>
+        </div>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <small class="muted">Node + Express + pdfjs + gTTS + SSE (progresso).</small>
+    </footer>
+  </main>
+
+  <script src="script.js"></script>
+</body>
+</html>

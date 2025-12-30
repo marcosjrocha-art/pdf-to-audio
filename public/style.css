@@ -1,0 +1,151 @@
+:root {
+  --bg: #0b0f17;
+  --card: #121a26;
+  --text: #e7eefc;
+  --muted: #9fb1d1;
+  --border: #24324a;
+  --btn: #2d6cdf;
+  --btn2: #1b263a;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+}
+
+.container {
+  max-width: 900px;
+  margin: 0 auto;
+  padding: 20px;
+}
+
+.header h1 { margin: 0 0 8px; }
+.header p { margin: 0; color: var(--muted); }
+
+.card {
+  margin-top: 18px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 16px;
+}
+
+.field { margin-bottom: 14px; }
+label { display: block; font-weight: 700; margin-bottom: 8px; }
+
+input[type="file"], select, textarea {
+  width: 100%;
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: #0f1622;
+  color: var(--text);
+}
+
+textarea { resize: vertical; }
+
+.actions {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 12px 0;
+}
+
+button, .buttonLink {
+  border: 0;
+  border-radius: 10px;
+  padding: 10px 14px;
+  cursor: pointer;
+  font-weight: 700;
+  background: var(--btn);
+  color: white;
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+button.secondary {
+  background: var(--btn2);
+  border: 1px solid var(--border);
+}
+
+button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.statusMsg { color: var(--muted); }
+
+.progressWrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 6px;
+}
+
+.progressBar {
+  width: 100%;
+  height: 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: #0f1622;
+  overflow: hidden;
+}
+
+.progressFill {
+  height: 100%;
+  background: white;
+  width: 0%;
+  transition: width 0.2s ease;
+}
+
+.result, .speech {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--border);
+}
+
+.hidden { display: none; }
+.muted { color: var(--muted); }
+
+.partsList {
+  display: grid;
+  gap: 12px;
+  margin-top: 10px;
+}
+
+.partCard {
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 12px;
+  background: #0f1622;
+}
+
+.partTop {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.partTitle {
+  font-weight: 800;
+}
+
+.partMeta {
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.partCard audio {
+  width: 100%;
+  margin-top: 10px;
+}
+
+.footer { margin-top: 18px; }

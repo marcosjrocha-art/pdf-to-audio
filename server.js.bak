@@ -1,0 +1,360 @@
+/**
+ * server.js (Versão 2)
+ *
+ * Recursos:
+ * - Upload de PDF (multer)
+ * - Extração de texto (pdf-parse)
+ * - Conversão em MP3 (gTTS) em "chunks" com progresso real
+ * - SSE (Server-Sent Events) para atualização de progresso no front-end
+ * - Rotas:
+ *   POST  /api/jobs            -> cria um job e inicia processamento
+ *   GET   /api/jobs/:id        -> status do job (polling)
+ *   GET   /api/jobs/:id/stream -> progresso via SSE
+ *   GET   /api/jobs/:id/text   -> texto extraído (para Web Speech)
+ *   GET   /audio/:file.mp3     -> arquivo mp3 (static)
+ */
+
+const express = require("express");
+const path = require("path");
+const fs = require("fs");
+const multer = require("multer");
+const pdfParse = require("pdf-parse");
+const { v4: uuidv4 } = require("uuid");
+const gTTS = require("gtts");
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+
+const PUBLIC_DIR = path.join(__dirname, "public");
+const UPLOADS_DIR = path.join(__dirname, "uploads");
+const AUDIO_DIR = path.join(__dirname, "audio");
+
+// garante pastas
+for (const dir of [UPLOADS_DIR, AUDIO_DIR]) {
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+}
+
+// arquivos estáticos
+app.use(express.static(PUBLIC_DIR));
+app.use("/audio", express.static(AUDIO_DIR));
+
+/**
+ * "Banco" em memória (didático)
+ * Em produção você usaria DB/Redis.
+ */
+const jobs = new Map(); // jobId -> { status, progress, message, audioUrl, text, lang, createdAt, error }
+const sseClients = new Map(); // jobId -> Set(res)
+
+/**
+ * multer (upload)
+ */
+const storage = multer.diskStorage({
+  destination: (req, file, cb) => cb(null, UPLOADS_DIR),
+  filename: (req, file, cb) => {
+    const safe = file.originalname.replace(/[^\w.-]+/g, "_");
+    cb(null, `${Date.now()}_${safe}`);
+  },
+});
+
+function fileFilter(req, file, cb) {
+  if (file.mimetype === "application/pdf") return cb(null, true);
+  return cb(new Error("Envie um arquivo PDF válido."), false);
+}
+
+const upload = multer({ storage, fileFilter });
+
+/**
+ * Normaliza o texto para ficar mais "falável"
+ */
+function normalizeText(text) {
+  return (text || "")
+    .replace(/\s+/g, " ")
+    .replace(/•/g, "-")
+    .replace(/\u0000/g, "")
+    .trim();
+}
+
+/**
+ * Quebra texto em blocos menores (gTTS costuma falhar com texto gigante)
+ */
+function chunkText(text, maxLen = 1800) {
+  const chunks = [];
+  let current = "";
+
+  // separa por frases simples
+  const sentences = text.split(/(?<=[.!?])\s+/);
+
+  for (const s of sentences) {
+    // se uma frase for enorme, corta na força
+    if (s.length > maxLen) {
+      for (let i = 0; i < s.length; i += maxLen) {
+        const part = s.slice(i, i + maxLen);
+        if ((current + " " + part).length > maxLen) {
+          if (current.trim()) chunks.push(current.trim());
+          current = part;
+        } else {
+          current += (current ? " " : "") + part;
+        }
+      }
+      continue;
+    }
+
+    if ((current + " " + s).length > maxLen) {
+      if (current.trim()) chunks.push(current.trim());
+      current = s;
+    } else {
+      current += (current ? " " : "") + s;
+    }
+  }
+
+  if (current.trim()) chunks.push(current.trim());
+  return chunks;
+}
+
+/**
+ * Atualiza job e notifica SSE
+ */
+function updateJob(jobId, patch) {
+  const job = jobs.get(jobId);
+  if (!job) return;
+
+  const updated = { ...job, ...patch };
+  jobs.set(jobId, updated);
+
+  // notifica clientes SSE conectados
+  const clients = sseClients.get(jobId);
+  if (clients && clients.size > 0) {
+    const payload = JSON.stringify({
+      jobId,
+      status: updated.status,
+      progress: updated.progress,
+      message: updated.message,
+      audioUrl: updated.audioUrl || null,
+      error: updated.error || null,
+    });
+
+    for (const res of clients) {
+      res.write(`event: progress\n`);
+      res.write(`data: ${payload}\n\n`);
+    }
+  }
+}
+
+/**
+ * Converte texto em MP3 com progresso
+ */
+async function textToMp3WithProgress(jobId, text, lang, outputFilePath) {
+  const chunks = chunkText(text, 1800);
+  const tempFiles = [];
+
+  // gera partes
+  for (let i = 0; i < chunks.length; i++) {
+    const partText = chunks[i];
+    const tempPath = outputFilePath.replace(/\.mp3$/i, `__part${i}.mp3`);
+    tempFiles.push(tempPath);
+
+    updateJob(jobId, {
+      status: "processing",
+      progress: Math.round((i / (chunks.length + 1)) * 100),
+      message: `Gerando áudio (${i + 1}/${chunks.length})...`,
+    });
+
+    await new Promise((resolve, reject) => {
+      const tts = new gTTS(partText, lang);
+      tts.save(tempPath, (err) => (err ? reject(err) : resolve()));
+    });
+  }
+
+  // concatena (simples e didático)
+  updateJob(jobId, {
+    status: "processing",
+    progress: 95,
+    message: "Finalizando arquivo MP3...",
+  });
+
+  await new Promise((resolve, reject) => {
+    const writeStream = fs.createWriteStream(outputFilePath);
+
+    const appendNext = (index) => {
+      if (index >= tempFiles.length) {
+        writeStream.end();
+        return resolve();
+      }
+      const rs = fs.createReadStream(tempFiles[index]);
+      rs.on("error", reject);
+      rs.on("end", () => appendNext(index + 1));
+      rs.pipe(writeStream, { end: false });
+    };
+
+    writeStream.on("error", reject);
+    appendNext(0);
+  });
+
+  // remove temporários
+  for (const f of tempFiles) {
+    try { fs.unlinkSync(f); } catch (_) {}
+  }
+
+  updateJob(jobId, {
+    status: "done",
+    progress: 100,
+    message: "Concluído!",
+  });
+}
+
+/**
+ * POST /api/jobs
+ * form-data:
+ * - pdf (arquivo)
+ * - lang ("pt" ou "en")
+ */
+app.post("/api/jobs", upload.single("pdf"), async (req, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ error: "Nenhum PDF enviado." });
+
+    const jobId = uuidv4();
+    const langChoice = (req.body.lang || "pt").toLowerCase();
+    const lang = langChoice === "en" ? "en-us" : "pt-br";
+
+    // cria job inicialmente
+    jobs.set(jobId, {
+      id: jobId,
+      status: "queued",
+      progress: 0,
+      message: "Job criado. Iniciando...",
+      audioUrl: null,
+      text: "",
+      lang,
+      createdAt: Date.now(),
+      error: null,
+    });
+
+    // responde logo com jobId (para o front acompanhar)
+    res.json({ jobId });
+
+    // processamento em "background" (no mesmo processo, mas assíncrono)
+    (async () => {
+      try {
+        updateJob(jobId, { status: "processing", progress: 5, message: "Extraindo texto do PDF..." });
+
+        const pdfBuffer = fs.readFileSync(req.file.path);
+        const parsed = await pdfParse(pdfBuffer);
+
+        let text = normalizeText(parsed.text);
+        if (!text) {
+          throw new Error("Não foi possível extrair texto do PDF (talvez seja PDF escaneado/imagem).");
+        }
+
+        // limite didático
+        const MAX_CHARS = 35000;
+        if (text.length > MAX_CHARS) {
+          text = text.slice(0, MAX_CHARS) + " ... (texto truncado para demonstração)";
+        }
+
+        // salva texto no job (para Web Speech)
+        updateJob(jobId, { text, progress: 10, message: "Texto extraído. Gerando MP3..." });
+
+        const outFile = path.join(AUDIO_DIR, `${jobId}.mp3`);
+        const audioUrl = `/audio/${jobId}.mp3`;
+        updateJob(jobId, { audioUrl });
+
+        await textToMp3WithProgress(jobId, text, lang, outFile);
+
+        // remove PDF enviado (opcional)
+        try { fs.unlinkSync(req.file.path); } catch (_) {}
+
+        // fecha SSE se quiser (a gente deixa aberto e o front fecha)
+      } catch (err) {
+        console.error(err);
+        updateJob(jobId, {
+          status: "error",
+          progress: 100,
+          message: "Falha ao processar.",
+          error: err.message || "Erro desconhecido",
+        });
+
+        try { fs.unlinkSync(req.file.path); } catch (_) {}
+      }
+    })();
+
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Erro ao criar job." });
+  }
+});
+
+/**
+ * GET /api/jobs/:id -> retorna status
+ */
+app.get("/api/jobs/:id", (req, res) => {
+  const job = jobs.get(req.params.id);
+  if (!job) return res.status(404).json({ error: "Job não encontrado." });
+
+  res.json({
+    jobId: job.id,
+    status: job.status,
+    progress: job.progress,
+    message: job.message,
+    audioUrl: job.audioUrl,
+    error: job.error,
+  });
+});
+
+/**
+ * GET /api/jobs/:id/text -> texto extraído (para Web Speech)
+ */
+app.get("/api/jobs/:id/text", (req, res) => {
+  const job = jobs.get(req.params.id);
+  if (!job) return res.status(404).json({ error: "Job não encontrado." });
+
+  if (!job.text) return res.status(400).json({ error: "Texto ainda não disponível." });
+
+  res.json({ text: job.text, lang: job.lang });
+});
+
+/**
+ * GET /api/jobs/:id/stream -> SSE (progresso em tempo real)
+ */
+app.get("/api/jobs/:id/stream", (req, res) => {
+  const jobId = req.params.id;
+  const job = jobs.get(jobId);
+  if (!job) return res.status(404).end();
+
+  // headers SSE
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache, no-transform");
+  res.setHeader("Connection", "keep-alive");
+
+  // manda estado inicial
+  res.write(`event: progress\n`);
+  res.write(`data: ${JSON.stringify({
+    jobId,
+    status: job.status,
+    progress: job.progress,
+    message: job.message,
+    audioUrl: job.audioUrl || null,
+    error: job.error || null,
+  })}\n\n`);
+
+  // registra cliente
+  if (!sseClients.has(jobId)) sseClients.set(jobId, new Set());
+  sseClients.get(jobId).add(res);
+
+  // remove ao desconectar
+  req.on("close", () => {
+    const set = sseClients.get(jobId);
+    if (set) {
+      set.delete(res);
+      if (set.size === 0) sseClients.delete(jobId);
+    }
+  });
+});
+
+// rota raiz
+app.get("/", (req, res) => {
+  res.sendFile(path.join(PUBLIC_DIR, "index.html"));
+});
+
+app.listen(PORT, () => {
+  console.log(`✅ Rodando em http://localhost:${PORT}`);
+});

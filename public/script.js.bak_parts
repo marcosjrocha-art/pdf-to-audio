@@ -1,0 +1,251 @@
+const pdfInput = document.getElementById("pdfInput");
+const fileInfo = document.getElementById("fileInfo");
+const langSelect = document.getElementById("langSelect");
+
+const startBtn = document.getElementById("startBtn");
+const extractBtn = document.getElementById("extractBtn");
+
+const statusMsg = document.getElementById("statusMsg");
+const progressFill = document.getElementById("progressFill");
+const progressText = document.getElementById("progressText");
+
+const resultBox = document.getElementById("result");
+const audioPlayer = document.getElementById("audioPlayer");
+const downloadLink = document.getElementById("downloadLink");
+
+// Web Speech
+const speechBox = document.getElementById("speechBox");
+const voiceSelect = document.getElementById("voiceSelect");
+const speakBtn = document.getElementById("speakBtn");
+const pauseBtn = document.getElementById("pauseBtn");
+const resumeBtn = document.getElementById("resumeBtn");
+const stopBtn = document.getElementById("stopBtn");
+const textPreview = document.getElementById("textPreview");
+
+let eventSource = null;
+let extractedText = "";
+
+function setStatus(text) {
+  statusMsg.textContent = `Status: ${text}`;
+}
+
+function setProgress(p) {
+  const v = Math.max(0, Math.min(100, Number(p) || 0));
+  progressFill.style.width = `${v}%`;
+  progressText.textContent = `${v}%`;
+}
+
+function closeStream() {
+  if (eventSource) {
+    eventSource.close();
+    eventSource = null;
+  }
+}
+
+function resetUI() {
+  setStatus("aguardando...");
+  setProgress(0);
+
+  resultBox.classList.add("hidden");
+  audioPlayer.src = "";
+  downloadLink.removeAttribute("href");
+
+  speechBox.classList.add("hidden");
+  textPreview.value = "";
+  extractedText = "";
+}
+
+pdfInput.addEventListener("change", () => {
+  const file = pdfInput.files?.[0];
+  fileInfo.textContent = file
+    ? `Arquivo: ${file.name} (${Math.round(file.size / 1024)} KB)`
+    : "Nenhum arquivo selecionado.";
+  resetUI();
+});
+
+function requireFileOrWarn() {
+  const file = pdfInput.files?.[0];
+  if (!file) {
+    setStatus("selecione um PDF primeiro.");
+    return null;
+  }
+  return file;
+}
+
+async function createJob(file) {
+  const form = new FormData();
+  form.append("pdf", file);
+  form.append("lang", langSelect.value);
+
+  const resp = await fetch("/api/jobs", { method: "POST", body: form });
+  const data = await resp.json();
+  if (!resp.ok) throw new Error(data?.error || "Erro ao criar job");
+  return data.jobId;
+}
+
+function openProgressStream(jobId, onDone) {
+  closeStream();
+  eventSource = new EventSource(`/api/jobs/${jobId}/stream`);
+
+  eventSource.addEventListener("progress", (ev) => {
+    const data = JSON.parse(ev.data);
+
+    setStatus(data.message || data.status);
+    setProgress(data.progress);
+
+    if (data.status === "done") {
+      closeStream();
+      onDone?.(data);
+    }
+
+    if (data.status === "error") {
+      closeStream();
+      setStatus(`erro: ${data.error || "falha ao processar"}`);
+      startBtn.disabled = false;
+      extractBtn.disabled = false;
+    }
+  });
+
+  eventSource.onerror = () => {
+    setStatus("conexão do progresso instável (SSE). Se travar, recarregue a página.");
+  };
+}
+
+startBtn.addEventListener("click", async () => {
+  const file = requireFileOrWarn();
+  if (!file) return;
+
+  resetUI();
+  startBtn.disabled = true;
+  extractBtn.disabled = true;
+
+  try {
+    setStatus("criando job...");
+    const jobId = await createJob(file);
+
+    setStatus("processando...");
+    openProgressStream(jobId, (data) => {
+      if (data.audioUrl) {
+        resultBox.classList.remove("hidden");
+        audioPlayer.src = data.audioUrl;
+        downloadLink.href = data.audioUrl;
+      }
+      setStatus("concluído!");
+      setProgress(100);
+      startBtn.disabled = false;
+      extractBtn.disabled = false;
+    });
+  } catch (err) {
+    console.error(err);
+    setStatus(`erro: ${err.message}`);
+    startBtn.disabled = false;
+    extractBtn.disabled = false;
+  }
+});
+
+extractBtn.addEventListener("click", async () => {
+  const file = requireFileOrWarn();
+  if (!file) return;
+
+  resetUI();
+  startBtn.disabled = true;
+  extractBtn.disabled = true;
+
+  try {
+    setStatus("criando job para extrair texto...");
+    const jobId = await createJob(file);
+
+    openProgressStream(jobId, async () => {
+      setStatus("pegando texto extraído...");
+
+      const resp = await fetch(`/api/jobs/${jobId}/text`);
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data?.error || "Não consegui obter o texto");
+
+      extractedText = data.text || "";
+      textPreview.value = extractedText.slice(0, 3000);
+      speechBox.classList.remove("hidden");
+
+      loadVoices();
+      setStatus("texto disponível! Escolha a voz e clique em Ler.");
+      startBtn.disabled = false;
+      extractBtn.disabled = false;
+    });
+  } catch (err) {
+    console.error(err);
+    setStatus(`erro: ${err.message}`);
+    startBtn.disabled = false;
+    extractBtn.disabled = false;
+  }
+});
+
+// ===== Web Speech API =====
+
+function webSpeechSupported() {
+  return "speechSynthesis" in window && "SpeechSynthesisUtterance" in window;
+}
+
+function loadVoices() {
+  voiceSelect.innerHTML = "";
+
+  if (!webSpeechSupported()) {
+    const opt = document.createElement("option");
+    opt.textContent = "Web Speech não suportado neste navegador";
+    voiceSelect.appendChild(opt);
+    speakBtn.disabled = true;
+    pauseBtn.disabled = true;
+    resumeBtn.disabled = true;
+    stopBtn.disabled = true;
+    return;
+  }
+
+  const voices = speechSynthesis.getVoices();
+  if (voices.length === 0) {
+    const opt = document.createElement("option");
+    opt.textContent = "Carregando vozes... tente novamente em alguns segundos";
+    voiceSelect.appendChild(opt);
+  } else {
+    voices.forEach((v, idx) => {
+      const opt = document.createElement("option");
+      opt.value = String(idx);
+      opt.textContent = `${v.name} (${v.lang})`;
+      voiceSelect.appendChild(opt);
+    });
+  }
+}
+
+if (webSpeechSupported()) {
+  speechSynthesis.onvoiceschanged = loadVoices;
+}
+
+function speakExtractedText() {
+  if (!webSpeechSupported()) return;
+  if (!extractedText) {
+    setStatus("não há texto extraído ainda.");
+    return;
+  }
+
+  const MAX_SPEAK_CHARS = 6000;
+  const textToSpeak = extractedText.slice(0, MAX_SPEAK_CHARS);
+
+  const utter = new SpeechSynthesisUtterance(textToSpeak);
+  utter.lang = (langSelect.value === "en") ? "en-US" : "pt-BR";
+
+  const voices = speechSynthesis.getVoices();
+  const idx = Number(voiceSelect.value || 0);
+  if (voices[idx]) utter.voice = voices[idx];
+
+  utter.onstart = () => setStatus("Web Speech: lendo...");
+  utter.onend = () => setStatus("Web Speech: finalizado.");
+  utter.onerror = () => setStatus("Web Speech: erro ao ler.");
+
+  speechSynthesis.cancel();
+  speechSynthesis.speak(utter);
+}
+
+speakBtn.addEventListener("click", speakExtractedText);
+pauseBtn.addEventListener("click", () => webSpeechSupported() && speechSynthesis.pause());
+resumeBtn.addEventListener("click", () => webSpeechSupported() && speechSynthesis.resume());
+stopBtn.addEventListener("click", () => webSpeechSupported() && speechSynthesis.cancel());
+
+resetUI();
